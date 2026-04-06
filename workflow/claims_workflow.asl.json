@@ -1,0 +1,182 @@
+{
+  "Comment": "Multi-agent claims processing workflow",
+  "StartAt": "DocumentExtraction",
+  "States": {
+    "DocumentExtraction": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock-agentcore:invokeAgent",
+      "Parameters": {
+        "AgentRuntimeEndpoint.$": "$.config.doc_extraction_endpoint",
+        "Input": {
+          "claim_id.$": "$.claim_id",
+          "documents.$": "$.submission.attachments"
+        }
+      },
+      "ResultPath": "$.extraction_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["AgentTimeoutError", "ServiceUnavailable"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Next": "HandleExtractionFailure",
+          "ResultPath": "$.error"
+        }
+      ],
+      "TimeoutSeconds": 300,
+      "Next": "ParallelAssessAndVerify"
+    },
+
+    "ParallelAssessAndVerify": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "DamageAssessment",
+          "States": {
+            "DamageAssessment": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::bedrock-agentcore:invokeAgent",
+              "Parameters": {
+                "AgentRuntimeEndpoint.$": "$.config.damage_assessment_endpoint",
+                "Input": {
+                  "claim_id.$": "$.claim_id",
+                  "extraction.$": "$.extraction_result.output"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["AgentTimeoutError", "ServiceUnavailable"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "TimeoutSeconds": 300,
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "CoverageVerification",
+          "States": {
+            "CoverageVerification": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::bedrock-agentcore:invokeAgent",
+              "Parameters": {
+                "AgentRuntimeEndpoint.$": "$.config.coverage_verification_endpoint",
+                "Input": {
+                  "claim_id.$": "$.claim_id",
+                  "extraction.$": "$.extraction_result.output"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["AgentTimeoutError", "ServiceUnavailable"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "TimeoutSeconds": 300,
+              "End": true
+            }
+          }
+        }
+      ],
+      "ResultPath": "$.parallel_results",
+      "Next": "FraudDetection"
+    },
+
+    "FraudDetection": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock-agentcore:invokeAgent",
+      "Parameters": {
+        "AgentRuntimeEndpoint.$": "$.config.fraud_detection_endpoint",
+        "Input": {
+          "claim_id.$": "$.claim_id",
+          "extraction.$": "$.extraction_result.output",
+          "assessment.$": "$.parallel_results[0].output",
+          "coverage.$": "$.parallel_results[1].output"
+        }
+      },
+      "ResultPath": "$.fraud_result",
+      "Retry": [
+        {
+          "ErrorEquals": ["AgentTimeoutError", "ServiceUnavailable"],
+          "IntervalSeconds": 3,
+          "MaxAttempts": 2,
+          "BackoffRate": 2.0
+        }
+      ],
+      "TimeoutSeconds": 120,
+      "Next": "FraudGate"
+    },
+
+    "FraudGate": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Variable": "$.fraud_result.output.decision",
+          "StringEquals": "PASS",
+          "Next": "ApprovePayout"
+        },
+        {
+          "Variable": "$.fraud_result.output.decision",
+          "StringEquals": "REVIEW",
+          "Next": "FlagForHumanReview"
+        }
+      ],
+      "Default": "FlagForHumanReview"
+    },
+
+    "ApprovePayout": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn.$": "$.config.approval_topic_arn",
+        "Message": {
+          "claim_id.$": "$.claim_id",
+          "status": "APPROVED",
+          "extraction.$": "$.extraction_result.output",
+          "assessment.$": "$.parallel_results[0].output",
+          "coverage.$": "$.parallel_results[1].output"
+        }
+      },
+      "End": true
+    },
+
+    "FlagForHumanReview": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn.$": "$.config.review_topic_arn",
+        "Message": {
+          "claim_id.$": "$.claim_id",
+          "status": "FLAGGED",
+          "fraud_result.$": "$.fraud_result.output",
+          "extraction.$": "$.extraction_result.output"
+        }
+      },
+      "End": true
+    },
+
+    "HandleExtractionFailure": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::sns:publish",
+      "Parameters": {
+        "TopicArn.$": "$.config.error_topic_arn",
+        "Message": {
+          "claim_id.$": "$.claim_id",
+          "status": "EXTRACTION_FAILED",
+          "error.$": "$.error"
+        }
+      },
+      "End": true
+    }
+  }
+}
